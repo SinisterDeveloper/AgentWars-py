@@ -27,15 +27,16 @@ Available Actions (returned by `on_turn`):
 from __future__ import annotations
 
 import random
+from collections import deque
 from typing import Any
 
 from client import (
     Action,
+    DIRECTIONS,
     EndInfo,
     StartInfo,
     TurnState,
     move,
-    place_bomb,
     run_agent,
 )
 
@@ -66,17 +67,62 @@ def on_turn(
     tournament_state: dict[str, Any],
 ) -> Action:
     """Called each turn. Return `move(direction)` or `place_bomb(countdown)`."""
-    legal = state.board.legal_moves()
+    board = state.board
+    legal = board.legal_moves()
     if not legal:
+        # The protocol expects a move even in a trapped position. This is the
+        # deterministic fallback; the server will resolve its illegality.
         return move("N")
 
-    """ Example bomb usage:
-    if state.has_bomb:
-        return place_bomb(3)
-    """
-    _ = place_bomb
+    current = board.pos
+    # Unknown cells are deliberately excluded from the reachable-space map.
+    # Only cells observed by the SDK and not known to be blocked count as safe.
+    known_open = board.visited_vision - board.obstacles - board.trails
+    if board.opp is not None:
+        known_open.discard(board.opp)
 
-    chosen = match_state["rng"].choice(legal)
+    opponent_reach: set[tuple[int, int]] = set()
+    if board.opp is not None:
+        for direction in board.legal_moves(pos=board.opp):
+            target = board.simulate_move(direction, pos=board.opp)
+            if target is not None and target != current:
+                opponent_reach.add(target)
+
+    def reachable_count(start: tuple[int, int]) -> int:
+        # Moving leaves the current tile as a trail, so it cannot be counted
+        # as a future destination.
+        blocked = set(board.trails)
+        blocked.add(current)
+        seen = {start}
+        queue = deque([start])
+        while queue:
+            pos = queue.popleft()
+            for direction in DIRECTIONS:
+                target = board.simulate_move(direction, pos=pos)
+                if (target is None or target in blocked or target not in known_open
+                        or target in seen):
+                    continue
+                seen.add(target)
+                queue.append(target)
+        return len(seen)
+
+    scored: list[tuple[tuple[int, int, int], Any]] = []
+    for direction in legal:
+        destination = board.simulate_move(direction)
+        if destination is None:
+            continue
+        next_exits = 0
+        for next_direction in DIRECTIONS:
+            target = board.simulate_move(next_direction, pos=destination)
+            if (target is not None and target != current and target in known_open
+                    and target not in board.trails):
+                next_exits += 1
+        space = reachable_count(destination)
+        contested = int(destination in opponent_reach)
+        # Prefer unshared space first, then larger safe regions and more exits.
+        scored.append(((-contested, space, next_exits), direction))
+
+    chosen = max(scored, key=lambda item: item[0])[1] if scored else legal[0]
     return move(chosen)  # type: ignore[arg-type]
 
 
